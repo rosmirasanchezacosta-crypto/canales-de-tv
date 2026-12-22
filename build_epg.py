@@ -225,17 +225,22 @@ def add_prog(index, keys, s, e, t, d):
         if s not in bucket:
             bucket[s] = {"s": s, "e": e, "t": t, "d": limpiar(d)}
 
-def parse_teleonline(path, index, need_keys):
+def parse_teleonline(path, index, need_keys, locked=None):
     import ijson
     n_ch = 0
     n_pr = 0
+    locked = locked if locked is not None else set()
+    used_here = set()
     with open(path, "rb") as f:
         for ch in ijson.items(f, "channels.item"):
             ids = [ch.get("id"), ch.get("name")] + list(ch.get("display_names") or [])
             keys = set(k for k in (norm(x) for x in ids) if k)
             keys &= need_keys
+            keys -= locked
+            keys -= used_here
             if not keys:
                 continue
+            used_here |= keys
             n_ch += 1
             for p in (ch.get("programmes") or []):
                 s = parse_date_ms(p.get("start"))
@@ -247,20 +252,26 @@ def parse_teleonline(path, index, need_keys):
                     t = t.get("value") or t.get("#text") or ""
                 add_prog(index, keys, s, e, str(t), str(p.get("desc") or p.get("description") or ""))
                 n_pr += 1
+    for k in used_here:
+        if index.get(k):
+            locked.add(k)
     log(f"    teleonline: {n_ch} canales cruzados, {n_pr} programas")
 
-def parse_xmltv_gz(path, index, need_keys, tag):
+def parse_xmltv_gz(path, index, need_keys, tag, locked=None):
     with gzip.open(path, "rb") as f:
         data = f.read()
     root = ET.fromstring(data)
+    locked = locked if locked is not None else set()
+    used_here = set()
     chan_keys = {}
     for ch in root.findall("channel"):
         cid = ch.get("id") or ""
         names = [cid] + [dn.text or "" for dn in ch.findall("display-name")]
         keys = set(k for k in (norm(x) for x in names) if k)
-        kept = keys & need_keys
+        kept = (keys & need_keys) - locked - used_here
         if kept:
             chan_keys[cid] = kept
+            used_here |= kept
     n_pr = 0
     for pr in root.findall("programme"):
         cid = pr.get("channel") or ""
@@ -275,6 +286,9 @@ def parse_xmltv_gz(path, index, need_keys, tag):
         d = (dnode.text if dnode is not None else "") or ""
         add_prog(index, kept, s, e, t, d)
         n_pr += 1
+    for k in used_here:
+        if index.get(k):
+            locked.add(k)
     log(f"    {tag}: {len(chan_keys)} canales cruzados, {n_pr} programas")
 
 def _intv_fetch(slug):
@@ -426,21 +440,23 @@ def main():
     log(f"    {len(canales)} canales en total, {len(need_keys)} claves de busqueda")
 
     index = {}
+    locked = set()
 
-    log("[2/6] Fuente teleonline (Espana/global)...")
-    try:
-        tj = fetch(TELEONLINE_JSON, "epg_test.json")
-        parse_teleonline(tj, index, need_keys)
-    except Exception as ex:
-        log("    AVISO teleonline fallo:", ex)
-
-    log("[3/6] Fuentes epgshare01 por pais...")
+    # Prioridad: primero CO -> MX -> AR -> ... (un solo pais por canal, sin mezclar señales)
+    log("[2/6] Fuentes epgshare01 por pais (1 señal por canal, prioridad CO)...")
     for tag, url in XMLTV_SOURCES.items():
         try:
             p = fetch(url, f"src_{tag}.xml.gz")
-            parse_xmltv_gz(p, index, need_keys, tag)
+            parse_xmltv_gz(p, index, need_keys, tag, locked)
         except Exception as ex:
             log(f"    AVISO {tag} fallo:", ex)
+
+    log("[3/6] Fuente teleonline (solo para canales que aun no tengan guia)...")
+    try:
+        tj = fetch(TELEONLINE_JSON, "epg_test.json")
+        parse_teleonline(tj, index, need_keys, locked)
+    except Exception as ex:
+        log("    AVISO teleonline fallo:", ex)
 
     log("[4/6] Fuente intv.com.co (parrilla real por canal)...")
     try:
@@ -461,8 +477,15 @@ def main():
     out = {}
     
     for k, bucket in index.items():
-        progs = [p for p in bucket.values() if p["e"] > lo and p["s"] < hi]
-        progs.sort(key=lambda p: p["s"])
+        raw = [p for p in bucket.values() if p["e"] > lo and p["s"] < hi]
+        raw.sort(key=lambda p: (p["s"], -(p["e"] - p["s"])))
+        progs = []
+        last_end = 0
+        for p in raw:
+            if p["s"] < last_end - 60_000:
+                continue
+            progs.append(p)
+            last_end = p["e"]
         
         # Si es tu canal KikeFlix, conservar varios programas para mostrar el actual y los siguientes
         if "kikeflix" in k:
